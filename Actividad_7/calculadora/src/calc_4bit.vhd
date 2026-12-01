@@ -5,40 +5,36 @@ use ieee.numeric_std.all;
 entity calc_4bit is
     generic (
         DEBOUNCE_CYCLES : natural := 120000; -- ~10 ms a 12 MHz
-        ACTIVE_LOW_DISP : boolean := false   -- false = activo en alto 
+        ACTIVE_LOW_DISP : boolean := false   -- false = activo en alto
     );
     port (
-        clk     : in  std_logic;                    -- Reloj 12 MHz (pin 94)
+        clk     : in  std_logic;                    -- Reloj de 12 MHz (pin 94)
         x       : in  std_logic_vector(7 downto 0); -- Panel de 8 interruptores
-        display : out std_logic_vector(7 downto 0)  -- 7 segmentos (6 downto 0) + Z (7)
+        display : out std_logic_vector(7 downto 0)  -- 7 segmentos (6 downto 0) + punto decimal Z (7)
     );
 end entity calc_4bit;
 
 architecture arch of calc_4bit is
-    type state_t is (ST_LOAD_A, ST_LOAD_B, ST_SHOW_Y);
-    signal st : state_t := ST_LOAD_A;
+    -- Registros de la calculadora
+    signal reg_a : std_logic_vector(3 downto 0) := (others => '0');
+    signal reg_b : std_logic_vector(3 downto 0) := (others => '0');
 
-    signal reg_a    : std_logic_vector(3 downto 0) := (others => '0');
-    signal reg_b    : std_logic_vector(3 downto 0) := (others => '0');
-    signal sel_fn   : std_logic_vector(3 downto 0);
-    signal alu_y    : std_logic_vector(3 downto 0);
-    signal alu_z    : std_logic;
+    -- Salidas de la ALU
+    signal alu_y : std_logic_vector(3 downto 0);
+    signal alu_z : std_logic;
 
+    -- Señal de 4 bits a mostrar en el display (A o B) y salida sin invertir
     signal hex_val  : std_logic_vector(3 downto 0);
-    signal dp_val   : std_logic;
     signal seg_7    : std_logic_vector(6 downto 0);
     signal raw_disp : std_logic_vector(7 downto 0);
 
-    -- Sincronizador, antirrebote y detector de flanco para x(6)
-    signal sync_0, sync_1 : std_logic := '0';
-    signal clean_state    : std_logic := '0';
-    signal prev_clean     : std_logic := '0';
-    signal step_pls       : std_logic := '0';
-    signal deb_cnt        : natural range 0 to DEBOUNCE_CYCLES := 0;
+    -- Sincronizador y antirrebote para x(6 downto 4)
+    signal deb_cnt  : natural range 0 to DEBOUNCE_CYCLES := 0;
+    signal sw_sync1 : std_logic_vector(2 downto 0) := (others => '0');
+    signal sw_sync2 : std_logic_vector(2 downto 0) := (others => '0');
+    signal sw_clean : std_logic_vector(2 downto 0) := (others => '0');
+    signal sw_prev  : std_logic_vector(2 downto 0) := (others => '0');
 begin
-
-    -- Código de operación 
-    sel_fn <= "00" & x(5 downto 4);
 
     -- Instancia de la ALU de 4 bits
     u_alu : entity work.alu
@@ -46,76 +42,52 @@ begin
             W => 4
         )
         port map (
-            sel_fn => sel_fn,
+            sel_fn => x(3 downto 0),
             A      => reg_a,
             B      => reg_b,
             Y      => alu_y,
             Z      => alu_z
         );
 
-    -- Sincronizador, antirrebote, pulso de flanco en x(6) y máquina de carga A -> B -> Y
+    -- Registros sincrónicos y detección de flanco ascendente (12 MHz)
     process(clk)
     begin
         if rising_edge(clk) then
-            step_pls <= '0';
+            -- Doble flip-flop para sincronizar entradas asíncronas x(6 downto 4)
+            sw_sync1 <= x(6 downto 4);
+            sw_sync2 <= sw_sync1;
 
-            if x(7) = '1' then
-                sync_0      <= '0';
-                sync_1      <= '0';
-                clean_state <= '0';
-                prev_clean  <= '0';
-                deb_cnt     <= 0;
-                st          <= ST_LOAD_A;
-                reg_a       <= (others => '0');
-                reg_b       <= (others => '0');
+            -- Muestreo periódico para eliminar rebotes mecánicos
+            if deb_cnt = DEBOUNCE_CYCLES then
+                deb_cnt  <= 0;
+                sw_prev  <= sw_clean;
+                sw_clean <= sw_sync2;
             else
-                sync_0 <= x(6);
-                sync_1 <= sync_0;
+                deb_cnt <= deb_cnt + 1;
+            end if;
 
-                if sync_1 = clean_state then
-                    deb_cnt <= 0;
-                elsif deb_cnt = DEBOUNCE_CYCLES then
-                    clean_state <= sync_1;
-                    deb_cnt     <= 0;
-                else
-                    deb_cnt <= deb_cnt + 1;
-                end if;
+            -- Detección de flanco ascendente
+            -- x(4) -> sw_clean(0): A <- x(3 downto 0)
+            if sw_clean(0) = '1' and sw_prev(0) = '0' and deb_cnt = 0 then
+                reg_a <= x(3 downto 0);
+            end if;
 
-                prev_clean <= clean_state;
+            -- x(5) -> sw_clean(1): B <- x(3 downto 0)
+            if sw_clean(1) = '1' and sw_prev(1) = '0' and deb_cnt = 0 then
+                reg_b <= x(3 downto 0);
+            end if;
 
-                if clean_state = '1' and prev_clean = '0' then
-                    step_pls <= '1';
-                    case st is
-                        when ST_LOAD_A =>
-                            reg_a <= x(3 downto 0);
-                            st    <= ST_LOAD_B;
-                        when ST_LOAD_B =>
-                            reg_b <= x(3 downto 0);
-                            st    <= ST_SHOW_Y;
-                        when ST_SHOW_Y =>
-                            st    <= ST_LOAD_A;
-                    end case;
-                end if;
+            -- x(6) -> sw_clean(2): A <- Y (resultado de la ALU)
+            if sw_clean(2) = '1' and sw_prev(2) = '0' and deb_cnt = 0 then
+                reg_a <= alu_y;
             end if;
         end if;
     end process;
 
-    -- Selección de qué mostrar y punto decimal (Z)
-    process(st, x, reg_a, reg_b, alu_y, alu_z)
-    begin
-        dp_val <= '0';
-        case st is
-            when ST_LOAD_A =>
-                hex_val <= reg_a;
-            when ST_LOAD_B =>
-                hex_val <= reg_b;
-            when ST_SHOW_Y =>
-                hex_val <= alu_y;
-                dp_val  <= alu_z;
-        end case;
-    end process;
+    -- Multiplexor de display: x(7) = '0' -> A, x(7) = '1' -> B
+    hex_val <= reg_a when x(7) = '0' else reg_b;
 
-    -- Decodificador hexadecimal a 7 segmentos (gfedcba)
+    -- Decodificador hexadecimal a 7 segmentos (orden: gfedcba, activo en alto)
     with hex_val select
         seg_7 <= "0111111" when "0000", -- 0
                  "0000110" when "0001", -- 1
@@ -132,9 +104,10 @@ begin
                  "0111001" when "1100", -- C
                  "1011110" when "1101", -- d
                  "1111001" when "1110", -- E
-                 "1110001" when others; -- F
+                 "1110001" when "1111", -- F
+                 "0000000" when others;
 
-    raw_disp <= dp_val & seg_7;
+    raw_disp <= alu_z & seg_7;
     display  <= not raw_disp when ACTIVE_LOW_DISP else raw_disp;
 
 end architecture arch;
